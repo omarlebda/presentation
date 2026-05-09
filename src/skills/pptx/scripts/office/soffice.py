@@ -15,10 +15,28 @@ Usage:
 """
 
 import os
+import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+
+
+def _find_soffice_binary() -> str:
+    """Locate soffice on PATH; fall back to standard install locations."""
+    for name in ("soffice", "soffice.exe", "libreoffice"):
+        found = shutil.which(name)
+        if found:
+            return found
+    if sys.platform == "win32":
+        for candidate in (
+            r"C:\Program Files\LibreOffice\program\soffice.exe",
+            r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        ):
+            if Path(candidate).exists():
+                return candidate
+    return "soffice"  # let subprocess raise
 
 
 def get_soffice_env() -> dict:
@@ -34,7 +52,7 @@ def get_soffice_env() -> dict:
 
 def run_soffice(args: list[str], **kwargs) -> subprocess.CompletedProcess:
     env = get_soffice_env()
-    return subprocess.run(["soffice"] + args, env=env, **kwargs)
+    return subprocess.run([_find_soffice_binary()] + args, env=env, **kwargs)
 
 
 
@@ -42,6 +60,9 @@ _SHIM_SO = Path(tempfile.gettempdir()) / "lo_socket_shim.so"
 
 
 def _needs_shim() -> bool:
+    # AF_UNIX doesn't exist on Windows; the LD_PRELOAD shim doesn't apply there.
+    if not hasattr(socket, "AF_UNIX"):
+        return False
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.close()

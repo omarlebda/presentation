@@ -23,6 +23,24 @@ from src.schema import DeckPlan, Fonts, Palette, SlidePlan, StyleProfile
 SLIDE_W = Inches(13.33)
 SLIDE_H = Inches(7.5)
 
+# Sane font-size caps. Profile extraction can pick up outlier sizes from
+# poster-style source decks (e.g., a giant stat number); cap before rendering.
+TITLE_PT_RANGE = (24.0, 48.0)
+BODY_PT_RANGE = (12.0, 22.0)
+CAPTION_PT_RANGE = (9.0, 14.0)
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, value))
+
+
+def _title_pt(profile_pt: float, bump: float = 0.0) -> float:
+    return _clamp(profile_pt + bump, *TITLE_PT_RANGE)
+
+
+def _body_pt(profile_pt: float, bump: float = 0.0) -> float:
+    return _clamp(profile_pt + bump, *BODY_PT_RANGE)
+
 
 def _hex_to_rgb(h: str) -> RGBColor:
     h = h.lstrip("#")
@@ -120,7 +138,7 @@ def _render_title(slide, plan: SlidePlan, profile: StyleProfile) -> None:
         title_tf,
         plan.title or "Untitled",
         family=profile.fonts.title.family,
-        size_pt=max(44.0, profile.fonts.title.size_pt + 8),
+        size_pt=_title_pt(profile.fonts.title.size_pt, bump=8),
         bold=True,
         color_hex=fg,
     )
@@ -131,7 +149,7 @@ def _render_title(slide, plan: SlidePlan, profile: StyleProfile) -> None:
             sub_tf,
             plan.subtitle,
             family=profile.fonts.body.family,
-            size_pt=profile.fonts.body.size_pt + 2,
+            size_pt=_body_pt(profile.fonts.body.size_pt, bump=2),
             color_hex=fg,
         )
 
@@ -149,7 +167,7 @@ def _render_section(slide, plan: SlidePlan, profile: StyleProfile) -> None:
         title_tf,
         plan.title or "",
         family=profile.fonts.title.family,
-        size_pt=profile.fonts.title.size_pt + 6,
+        size_pt=_title_pt(profile.fonts.title.size_pt, bump=6),
         bold=True,
         color_hex=fg,
     )
@@ -159,7 +177,7 @@ def _render_section(slide, plan: SlidePlan, profile: StyleProfile) -> None:
             body_tf,
             plan.body,
             family=profile.fonts.body.family,
-            size_pt=profile.fonts.body.size_pt,
+            size_pt=_body_pt(profile.fonts.body.size_pt),
             color_hex=fg,
         )
 
@@ -167,6 +185,7 @@ def _render_section(slide, plan: SlidePlan, profile: StyleProfile) -> None:
 def _render_bullets(slide, plan: SlidePlan, profile: StyleProfile) -> None:
     _set_slide_bg(slide, "#FFFFFF")
     primary = profile.palette.primary
+    body_color = profile.fonts.body.color or "#222222"
 
     # Title with side bar
     _add_rect(slide, Inches(0.6), Inches(0.65), Inches(0.1), Inches(0.55), primary)
@@ -175,15 +194,16 @@ def _render_bullets(slide, plan: SlidePlan, profile: StyleProfile) -> None:
         title_tf,
         plan.title or "",
         family=profile.fonts.title.family,
-        size_pt=profile.fonts.title.size_pt,
+        size_pt=_title_pt(profile.fonts.title.size_pt),
         bold=True,
-        color_hex="#111111",
+        color_hex=primary,
     )
 
     # Bullets
     body_tf = _add_textbox(slide, Inches(0.85), Inches(1.6), Inches(11.5), Inches(5.2))
     body_tf.word_wrap = True
     bullets = plan.bullets or ([plan.body] if plan.body else [])
+    body_size = _body_pt(profile.fonts.body.size_pt, bump=2)
     for i, b in enumerate(bullets):
         p = body_tf.paragraphs[0] if i == 0 else body_tf.add_paragraph()
         p.text = f"•  {b}"
@@ -191,13 +211,14 @@ def _render_bullets(slide, plan: SlidePlan, profile: StyleProfile) -> None:
         p.space_after = Pt(8)
         for run in p.runs:
             run.font.name = profile.fonts.body.family
-            run.font.size = Pt(profile.fonts.body.size_pt + 2)
-            run.font.color.rgb = _hex_to_rgb("#222222")
+            run.font.size = Pt(body_size)
+            run.font.color.rgb = _hex_to_rgb(body_color)
 
 
 def _render_two_column(slide, plan: SlidePlan, profile: StyleProfile) -> None:
     _set_slide_bg(slide, "#FFFFFF")
     primary = profile.palette.primary
+    body_color = profile.fonts.body.color or "#222222"
 
     _add_rect(slide, Inches(0.6), Inches(0.65), Inches(0.1), Inches(0.55), primary)
     title_tf = _add_textbox(slide, Inches(0.85), Inches(0.55), Inches(11.5), Inches(0.85))
@@ -205,15 +226,16 @@ def _render_two_column(slide, plan: SlidePlan, profile: StyleProfile) -> None:
         title_tf,
         plan.title or "",
         family=profile.fonts.title.family,
-        size_pt=profile.fonts.title.size_pt,
+        size_pt=_title_pt(profile.fonts.title.size_pt),
         bold=True,
-        color_hex="#111111",
+        color_hex=primary,
     )
 
     bullets = plan.bullets or []
     half = (len(bullets) + 1) // 2
     left_col = bullets[:half]
     right_col = bullets[half:]
+    body_size = _body_pt(profile.fonts.body.size_pt, bump=2)
 
     def _col(items: list[str], left: float):
         if not items:
@@ -226,8 +248,8 @@ def _render_two_column(slide, plan: SlidePlan, profile: StyleProfile) -> None:
             p.space_after = Pt(8)
             for run in p.runs:
                 run.font.name = profile.fonts.body.family
-                run.font.size = Pt(profile.fonts.body.size_pt + 2)
-                run.font.color.rgb = _hex_to_rgb("#222222")
+                run.font.size = Pt(body_size)
+                run.font.color.rgb = _hex_to_rgb(body_color)
 
     _col(left_col, 0.85)
     _col(right_col, 7.0)
@@ -245,7 +267,7 @@ def _render_stat_callout(slide, plan: SlidePlan, profile: StyleProfile) -> None:
             title_tf,
             plan.title,
             family=profile.fonts.body.family,
-            size_pt=profile.fonts.body.size_pt + 2,
+            size_pt=_body_pt(profile.fonts.body.size_pt, bump=2),
             color_hex=fg,
         )
 
@@ -254,7 +276,7 @@ def _render_stat_callout(slide, plan: SlidePlan, profile: StyleProfile) -> None:
         stat_tf,
         plan.stat_value or "—",
         family=profile.fonts.title.family,
-        size_pt=120,
+        size_pt=120,  # stat callouts are intentionally huge
         bold=True,
         color_hex=accent,
         align=PP_ALIGN.LEFT,
@@ -266,7 +288,7 @@ def _render_stat_callout(slide, plan: SlidePlan, profile: StyleProfile) -> None:
             label_tf,
             plan.stat_label,
             family=profile.fonts.body.family,
-            size_pt=profile.fonts.body.size_pt + 4,
+            size_pt=_body_pt(profile.fonts.body.size_pt, bump=4),
             color_hex=fg,
         )
 
@@ -274,14 +296,15 @@ def _render_stat_callout(slide, plan: SlidePlan, profile: StyleProfile) -> None:
 def _render_quote(slide, plan: SlidePlan, profile: StyleProfile) -> None:
     _set_slide_bg(slide, "#FFFFFF")
     accent = profile.palette.accent
+    primary = profile.palette.primary
     _add_rect(slide, Inches(1), Inches(2.3), Inches(0.15), Inches(2.2), accent)
     body_tf = _add_textbox(slide, Inches(1.5), Inches(2.3), Inches(10.5), Inches(2.8))
     _set_text(
         body_tf,
         f"“{plan.body or plan.title or ''}”",
         family=profile.fonts.title.family,
-        size_pt=profile.fonts.title.size_pt + 6,
-        color_hex="#111111",
+        size_pt=_title_pt(profile.fonts.title.size_pt, bump=2),
+        color_hex=primary,
     )
     if plan.subtitle:
         sub_tf = _add_textbox(slide, Inches(1.5), Inches(5.2), Inches(10.5), Inches(0.8))
@@ -289,7 +312,7 @@ def _render_quote(slide, plan: SlidePlan, profile: StyleProfile) -> None:
             sub_tf,
             f"— {plan.subtitle}",
             family=profile.fonts.body.family,
-            size_pt=profile.fonts.body.size_pt,
+            size_pt=_body_pt(profile.fonts.body.size_pt),
             color_hex="#666666",
         )
 
@@ -316,28 +339,32 @@ def _render_image_left(slide, plan: SlidePlan, profile: StyleProfile) -> None:
     if not placed:
         _add_rect(slide, img_left, img_top, img_w, img_h, profile.palette.secondary)
 
-    # Title + bullets on the right
-    _add_rect(slide, Inches(6.7), Inches(0.65), Inches(0.1), Inches(0.55), primary)
-    title_tf = _add_textbox(slide, Inches(6.95), Inches(0.55), Inches(6), Inches(0.85))
+    # Title + bullets on the right column (narrower, so cap the title smaller
+    # and give it room to wrap to two lines without overlapping the body).
+    body_color = profile.fonts.body.color or "#222222"
+    _add_rect(slide, Inches(6.7), Inches(0.65), Inches(0.1), Inches(1.0), primary)
+    title_tf = _add_textbox(slide, Inches(6.95), Inches(0.55), Inches(6.2), Inches(1.7))
+    title_tf.word_wrap = True
     _set_text(
         title_tf,
         plan.title or "",
         family=profile.fonts.title.family,
-        size_pt=profile.fonts.title.size_pt,
+        size_pt=min(_title_pt(profile.fonts.title.size_pt), 28.0),
         bold=True,
-        color_hex="#111111",
+        color_hex=primary,
     )
-    body_tf = _add_textbox(slide, Inches(6.95), Inches(1.6), Inches(6), Inches(5))
+    body_tf = _add_textbox(slide, Inches(6.95), Inches(2.4), Inches(6.2), Inches(4.4))
     body_tf.word_wrap = True
     bullets = plan.bullets or ([plan.body] if plan.body else [])
+    body_size = _body_pt(profile.fonts.body.size_pt, bump=2)
     for i, b in enumerate(bullets):
         p = body_tf.paragraphs[0] if i == 0 else body_tf.add_paragraph()
         p.text = f"•  {b}"
         p.space_after = Pt(8)
         for run in p.runs:
             run.font.name = profile.fonts.body.family
-            run.font.size = Pt(profile.fonts.body.size_pt + 2)
-            run.font.color.rgb = _hex_to_rgb("#222222")
+            run.font.size = Pt(body_size)
+            run.font.color.rgb = _hex_to_rgb(body_color)
 
 
 def _render_closing_cta(slide, plan: SlidePlan, profile: StyleProfile) -> None:
@@ -351,7 +378,7 @@ def _render_closing_cta(slide, plan: SlidePlan, profile: StyleProfile) -> None:
         title_tf,
         plan.title or "Thank you",
         family=profile.fonts.title.family,
-        size_pt=profile.fonts.title.size_pt + 12,
+        size_pt=_title_pt(profile.fonts.title.size_pt, bump=12),
         bold=True,
         color_hex=fg,
     )
@@ -362,7 +389,7 @@ def _render_closing_cta(slide, plan: SlidePlan, profile: StyleProfile) -> None:
             sub_tf,
             plan.body,
             family=profile.fonts.body.family,
-            size_pt=profile.fonts.body.size_pt + 2,
+            size_pt=_body_pt(profile.fonts.body.size_pt, bump=2),
             color_hex=accent,
         )
 

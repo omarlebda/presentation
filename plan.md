@@ -1,264 +1,323 @@
-# Implementation Plan — AI Presentation Generator
+# Implementation Plan — Agency Deck Generator
 
-**Companion to:** `prd.md`
-**Tracker:** `progress.md`
+**Companion to:** [`prd.md`](./prd.md)
+**Tracker:** [`progress.md`](./progress.md)
 **Date:** 2026-05-09
+**Plan version:** v2 — agency / multi-client pivot
 
-This plan turns the PRD into nine executable phases covering backend (Claude Agent SDK), frontend (web UI), and ops. Each phase has scope, deliverables, exit criteria, and owner-agnostic tasks. Update `progress.md` at the end of every working session.
+> v1 of the plan covered a single-user "make my deck" tool through P9. P0–P4 of that plan are shipped, including the **Skill-driven generator** (`src/subagents/skill_generator.py`) which produced 88/100 QA decks in live testing. v2 keeps that engine and rebuilds everything around it: auth, clients, projects, typed references, chat-based editing loop, save-back, and the always-on style quality prompt.
 
 ---
 
-## Tech stack at a glance
+## What's already done (do not redo)
 
-| Layer | Choice |
+| Capability | Where |
 |---|---|
-| Agent runtime | Claude Agent SDK (Python) |
-| Models | `claude-opus-4-7` (generation), `claude-haiku-4-5` (ingestion + QA scoring) |
-| PPTX I/O | `python-pptx` (read), official PPTX Skill (write) |
-| Visual QA | LibreOffice headless → PDF → `Pillow` thumbnails |
-| Backend API | FastAPI (Python) — same process as the agent |
-| Frontend | Next.js 14 (App Router) + TypeScript + Tailwind + shadcn/ui |
-| Auth (v1) | Single-user local; magic-link + JWT later |
-| Storage | Local filesystem + SDK memory store; S3-compatible (MinIO) optional |
-| Streaming | Server-Sent Events from FastAPI to the UI |
-| Deploy | Docker Compose (dev), single VM or Fly.io (prod) |
+| ✅ FastAPI + Next.js 14 scaffold, dev environment, Docker plan | `src/api/`, `web/` |
+| ✅ Vendored & Windows-patched Anthropic PPTX Skill | `src/skills/pptx/` |
+| ✅ `markitdown[pptx]` + PyMuPDF + `pptxgenjs` Node runtime | `runtime/`, `pyproject.toml` |
+| ✅ Skill-driven agent (Claude Agent SDK + Bash/Read/Write/Edit) | `src/subagents/skill_generator.py` |
+| ✅ Vision QA reviewer (Anthropic SDK direct, structured tool-use) | `src/subagents/qa_reviewer.py` |
+| ✅ Run log persistence (`outputs/<stem>.run.json`) | `src/hooks/runs.py` |
+| ✅ Style guide loader + GET/PUT API + UI | `src/tools/style_guide.py`, `web/app/style-guide/` |
+| ✅ Single-user generate UI with SSE log + thumbnails + per-slide QA badges | `web/app/generate/`, `web/components/SlideQAPanel.tsx` |
+| ✅ Live e2e validated: 5-slide LLM deck, 3.5 min, QA 88/100 | `outputs/skill1.pptx` |
+
+> What we **retire** in v2: the hardcoded `render_pptx.py` renderer + the deterministic `DeckPlan` schema + the PreToolUse plan validator. Those were single-user MVP scaffolding. The Skill-driven agent replaces them.
 
 ---
 
-## Phase 0 — Foundations & Spike (Week 1)
+## Tech stack (additions on top of what's already in repo)
 
-**Goal:** prove the path end-to-end with a throwaway deck; lock the repo skeleton.
+| Layer | Add |
+|---|---|
+| DB | PostgreSQL 16 + SQLAlchemy 2 + Alembic migrations |
+| Auth | `passlib`/`argon2`, `python-jose` for JWT, `resend` (or SES) for magic-link email |
+| Storage | `boto3` + MinIO container in dev / S3 in prod, behind a small `BlobStore` interface |
+| Queue (light) | Redis + `arq` for the per-agency generation semaphore (P12) |
+| Observability | OpenTelemetry exporter + Sentry |
 
-**Backend tasks**
-- Initialize Python project (`uv` or `poetry`), install `claude-agent-sdk`, `python-pptx`, `pptxgenjs` deps via Node sidecar.
-- Wire the official PPTX Skill from `anthropics/skills` (vendor or submodule).
-- Write a 30-line script that calls the SDK with one hard-coded prompt and produces `outputs/hello.pptx`.
+---
 
-**Frontend tasks**
-- Scaffold Next.js 14 app under `web/` with Tailwind + shadcn/ui.
-- One page: a textarea, a "Generate" button, and a results pane that just echoes the request (no backend yet).
+## Phase 5 — Auth + DB schema + storage layer (week 1 of v2)
 
-**Ops tasks**
-- Repo layout per PRD §6.2; add `.env.example`, `.gitignore`, `Makefile`.
-- `docker-compose.yml` with two services: `api` and `web` (frontend can hit the API stub).
+**Goal:** turn the single-user app into one with real users, real data, and a place to put files. No new product features yet.
+
+**Backend**
+- Provision Postgres (Docker Compose service) + Alembic.
+- Models: `User`, `Client`, `Project`, `Reference`, `Generation`, `GenerationMessage` (per PRD §7.3).
+- `BlobStore` interface with `LocalDriver` (dev) and `S3Driver` (prod) — same API: `put(key, file)`, `get(key)`, `signed_url(key)`, `delete(key)`.
+- Auth: magic-link email + JWT issuance; `current_user` FastAPI dependency.
+- `/auth/request-link`, `/auth/callback?token=...`, `/auth/me`, `/auth/logout`.
+- Migrate existing `outputs/`, `profiles/`, `knowledge-base/` to be agency-scoped folders inside the new blob store interface (the existing files keep working via the local driver).
+
+**Frontend**
+- `/login` page (email field → "we sent you a link").
+- `/auth/callback` route.
+- Auth context + protected layout — every page except `/login` requires a session.
+- Sign-out menu.
+
+**Tests / CI**
+- `tests/test_auth.py` — magic-link round trip; expired token rejection; `current_user` enforcement on a protected route.
 
 **Exit criteria**
-- `make dev` brings up API + web on localhost.
-- A `.pptx` is produced from the CLI script and opens cleanly in PowerPoint.
+- Two distinct employees can sign in and see the same shared data.
+- All existing endpoints require auth (or are explicitly public).
+- `BlobStore` swappable via env var.
 
 ---
 
-## Phase 1 — Style Ingestion (Weeks 2–3)
+## Phase 6 — Clients & Projects (weeks 2–3)
 
-**Goal:** turn a folder of `.pptx` files into a versioned `style-profile.json`.
+**Goal:** the entity hierarchy. Employees can create, browse, and manage clients and the projects under them.
 
-**Backend tasks**
-- Implement `extract_style` custom MCP tool (`src/tools/extract_style.py`):
-  - Parse slides, masters, theme XML via `python-pptx`.
-  - Frequency-weight palette colors; cluster near-duplicates (CIEDE2000, ε ≈ 5).
-  - Detect title/body/caption font roles by size + position.
-  - Classify each slide into a layout taxonomy (`title`, `section`, `two_column`, `image_left`, `stat_callout`, `closing_cta`, `other`).
-  - Compute slide rhythm (Markov-ish ordering signature).
-  - Hash recurring shapes/images to identify logos.
-- Build `style-analyzer` sub-agent that orchestrates the tool over a folder and writes `profiles/<name>.json`.
-- Add `/profiles` API: `POST /profiles` (ingest), `GET /profiles`, `GET /profiles/:name`, `DELETE /profiles/:name`.
-- Persist profiles to disk and register them in the SDK memory store.
+**Backend**
+- `/clients` (GET, POST), `/clients/:cid` (GET, PUT, DELETE-soft).
+- `/clients/:cid/projects` (GET, POST), `/clients/:cid/projects/:pid` (GET, PUT, DELETE-soft).
+- Logo upload sub-route per entity, persisted via `BlobStore`, served via signed URL.
+- Search/filter on clients (`?q=` substring + `?archived=`).
+- Audit log writes on every create/update/delete.
 
-**Frontend tasks**
-- "Knowledge Base" page:
-  - Drag-and-drop uploader for `.pptx` (multipart upload, chunked).
-  - List of uploaded decks with size, slide count, ingestion status.
-  - "Build profile" button → SSE progress stream from the analyzer.
-  - Profile detail view: palette swatches, font samples, layout distribution chart, rhythm timeline.
-- Profile selector component (used later in the generator).
+**Frontend**
+- `/clients` — list (cards with logo + name + project count + last activity), search, "New client" CTA.
+- `/clients/[cid]` — header (logo, name, description editable inline), project grid, "New project" CTA, "Archive client" action.
+- `/clients/[cid]/projects/[pid]` — project workspace shell with tabs: **References** | **Generate** | **Decks** | **Settings**. (Tab content lands in P7+.)
+- Breadcrumbs + persistent left nav.
+- Empty states for every list view.
+
+**Tests**
+- Playwright smoke: sign-in → create client → create project → archive → confirm archived clients hidden by default.
 
 **Exit criteria**
-- Ingesting 5–20 real decks produces a profile a human reviewer agrees "looks like the corpus".
-- Re-running ingestion is idempotent and produces a diff report.
+- One employee can model an agency's roster: 5+ clients, 2+ projects each, with logos and descriptions, in under 10 min.
+- Soft-archive prevents deletes when generations exist.
 
 ---
 
-## Phase 2 — Style Guide & Generator MVP (Week 4)
+## Phase 7 — Typed Reference manager (weeks 3–4)
 
-**Goal:** generate a deck that respects both the profile and a user-editable style guide.
+**Goal:** reference uploads with real types, previews, and the "primary design" mechanic.
 
-**Backend tasks**
-- Implement `style-guide.md` loader; inject into generator system prompt on every run.
-- Build `generator` sub-agent: takes `{topic, audience, slide_count, outline?, profile_name}`, calls PPTX Skill, returns deck path + thumbnails.
-- Add `/generate` API (SSE): emits events for `outline_drafted`, `slide_authored`, `qa_pass`, `done`.
-- Add `/style-guide` API: `GET`, `PUT`.
+**Backend**
+- `/projects/:pid/references` — `GET` (list, filter by `kind`), `POST` (multipart upload, requires `kind`).
+- `/references/:rid` — `GET` (metadata), `PUT` (rename, retag, edit notes), `DELETE`.
+- `/projects/:pid/references/:rid/preview` — returns thumbnail (pptx → grid jpg via existing skill `thumbnail.py`; pdf → first-page png via PyMuPDF; image → resized).
+- `/projects/:pid/primary-design` — `GET`, `PUT` (sets `Project.primary_design_ref_id`, must reference a `design_pptx`).
+- Quotas: per-file size by kind (PRD §FR-12); per-project total; clear 413 errors with remaining-quota in response body.
+- Bulk endpoints: `POST /projects/:pid/references/bulk-delete`, `POST .../bulk-retag`.
 
-**Frontend tasks**
-- "Generate" page:
-  - Form: topic, audience, slide count, profile picker, optional outline textarea.
-  - Live progress panel consuming the SSE stream (per-slide ticks).
-  - Result view: per-slide thumbnail grid + download button.
-- "Style Guide" page: monaco-editor wrapper over `style-guide.md` with save / revert.
+**Frontend**
+- **References tab** of project workspace:
+  - Upload zone with kind selector (radio chips: `context_pptx` / `design_pptx` / `pdf` / `image` / `report`)
+  - Filter chips (same kinds + "all")
+  - Reference card: thumbnail, filename, kind tag, size, uploaded-by + when, notes editor, kebab menu (rename, retag, delete)
+  - "Set as primary design" star button on `design_pptx` cards
+  - Bulk-select mode with toolbar
+- File preview drawer for any reference (lightbox style).
+
+**Tests**
+- pytest: upload of each kind, retag rejection (cannot retag a pptx as image), primary-design enforcement.
+- Playwright: upload 1 of each kind, set primary, bulk-delete two references.
 
 **Exit criteria**
-- A generated deck visibly matches the profile and obeys at least one rule added to the style guide.
-- Round-trip (open in PowerPoint, edit, re-save) does not corrupt the file.
+- Project workspace looks like a real reference library, not a flat list.
+- Primary design pptx is enforced as a precondition for generation in P8.
 
 ---
 
-## Phase 3 — Style Enforcement Hooks (Week 5)
+## Phase 8 — Multi-source context pipeline + scope selection (weeks 5–6)
 
-**Goal:** make style violations impossible, not just unlikely.
+**Goal:** rebuild the Generate tab around the new entity model, wire all the typed references into the context the agent receives, and add scope selection.
 
-**Backend tasks**
-- Implement `PreToolUse` hook on PPTX-write operations:
-  - Reject off-palette colors (return nearest approved hex).
-  - Reject non-whitelisted fonts (return nearest by family/weight).
-  - Reject layouts not in the learned set (return closest match).
-- Implement `PostToolUse` hook to log every accept/reject with offending value + replacement.
-- Cap retries (default 3); on exhaustion, surface a structured error to the UI.
+**Backend**
+- `src/ingestion/` modules:
+  - `pptx_text.py` — wraps `markitdown` for `context_pptx` references.
+  - `pptx_design.py` — wraps the existing skill `thumbnail.py` + a slimmed-down palette/font extractor (re-use logic from the retired `extract_style.py` but only for *advisory* metadata, NOT to constrain the agent).
+  - `pdf.py` — PyMuPDF text + page count + first-page thumbnail.
+  - `image.py` — Pillow re-encode + sanity check.
+  - `report.py` — markitdown over .docx/.xlsx/.pdf reports + table extraction.
+- `src/agents/context_builder.py`:
+  - Inputs: `Generation` object, `scope`
+  - Loads project (or all of client's projects if `client_all`)
+  - Pulls every reference, runs the right ingestion module per `kind`
+  - Honors token budget: design ref + user prompt are always-in; content refs ranked by `(kind priority, recency, size penalty)` until budget hit
+  - Returns: `{ design_thumbnails: [paths], content_text: str, asset_paths: [paths], cited_refs: [ref_ids] }`
+- `POST /generations` — accepts: `client_id`, `project_id?`, `scope`, `topic`, `audience`, `slide_count`, `outline?`, `overrides`. Creates a `Generation` row, runs `skill_generator` with the assembled context, streams SSE events.
+- `skill_generator.py` is updated to accept the assembled context bundle (replacing the old `knowledge-base/` glob).
+- The **always-on quality prompt** (PRD §5.10) is loaded from `src/subagents/prompts/quality.md` and prepended to every system prompt. Versioned — generations record which version they used.
 
-**Frontend tasks**
-- "Run details" drawer accessible from any generation: shows hook log (accepted/rejected/replaced), retry count, final QA score.
-- Toggle in the Generate form: "strict mode" (hook = reject) vs "advisory mode" (hook = warn).
+**Frontend**
+- **Generate tab** of project workspace:
+  - Scope picker (`This project` / `All projects of <client>`)
+  - Brief / audience / slide count / outline form
+  - "Style overrides" collapsible: palette hex inputs, font override, image drop zone, tone slider
+  - Primary-design selector (defaulted to the project's primary if set; otherwise dropdown of available `design_pptx`)
+  - "Generate" CTA blocked with clear CTA if no design ref exists
+  - Progress panel consuming the SSE stream (events: `analyzing_reference`, `assembling_context`, `authoring`, `qa_thumbnails`, `qa_score`, `done`)
+
+**Tests**
+- pytest: ingestion of each ref type produces non-empty content; context_builder respects budget; missing primary-design returns a 412 with helpful body.
+- Live test: generate a deck for one of the user's real clients with mixed reference kinds; verify QA aggregate ≥ 80.
 
 **Exit criteria**
-- Adversarial prompt ("use neon green text") is corrected automatically without user intervention.
-- Hook log is visible and human-readable in the UI.
+- Generation works for both scopes.
+- Output decks visibly reflect the design pptx's palette and fonts.
+- Citations appear in speaker notes when content refs were used.
 
 ---
 
-## Phase 4 — Visual QA Loop (Week 6)
+## Phase 9 — Chat editing loop + version timeline + revert (weeks 7–8)
 
-**Goal:** the agent self-reviews its output before handing it off.
+**Goal:** turn Generate into a chat surface. Every chat turn revises slides; every state is restorable.
 
-**Backend tasks**
-- `render_thumbnails` tool: LibreOffice headless → PDF → `Pillow` PNGs (one per slide).
-- `qa-reviewer` sub-agent: feeds thumbnails + profile to Claude vision, scores 0–100 per slide, flags issues (centered body text, repeated layouts, contrast failures, AI tells from the PPTX Skill checklist).
-- Retry loop: if average score < threshold (default 80), regenerate failing slides only.
-- Stream QA events to the SSE channel.
+**Backend**
+- `GenerationMessage` table populated on every chat turn (user + assistant + occasional system).
+- `POST /generations/:gid/messages` — appends a user message, kicks off the editor sub-agent, streams the response over SSE. Body includes optional dropped image attachments.
+- `src/subagents/editor.py` — Claude Agent SDK with Bash + Read + Write + Edit. System prompt includes: the always-on quality prompt, the prior `runtime/build.js`, and the user's instruction. Outputs an updated `build.js`, re-renders just the affected slide(s) (or the full deck), and produces fresh thumbnails.
+- Slide-scoped revisions: editor edits only the affected slide function in `build.js`, runs node, captures only the changed thumbnails. Full-deck revisions: re-render everything.
+- Snapshots: every assistant turn that produces a new `.pptx` writes the file to a versioned key (`generations/<gid>/v<n>.pptx`) and stores `deck_snapshot_storage_key` on the message. Soft cap of 20 turns per generation.
+- `POST /generations/:gid/messages/:mid/revert` — sets the active deck back to that snapshot.
 
-**Frontend tasks**
-- Per-slide score badge on the thumbnail grid.
-- Click a slide → side panel with QA notes and a "regenerate this slide" action.
-- Aggregate QA score on the deck card.
+**Frontend**
+- Generate tab pivots after the first deck lands:
+  - **Left column:** chat thread with the agent. User messages, agent responses, dropped images inline.
+  - **Right column:** persistent thumbnail grid + per-slide QA badges; clicking a thumbnail prefills the chat with "Revise slide N: ".
+- Version timeline along the bottom: each turn = a dot; click to revert; current state highlighted.
+- "Add image to this turn" drop zone in the chat composer.
+- Soft-cap warning at 15 turns ("consider accepting + iterating in a fresh generation").
+
+**Tests**
+- pytest: editor produces valid `.pptx` on a slide-scoped edit; revert restores prior snapshot byte-identically; image attachment flows into agent context.
+- Playwright: full conversation — generate, "redo slide 3 with a stat callout", "swap palette to navy + orange", revert to v2, accept.
 
 **Exit criteria**
-- QA loop reduces manual fixes by a measurable margin on a held-out test set of 10 prompts.
-- Regenerate-single-slide works without re-authoring the whole deck.
+- Slide-level revisions complete in < 90 s.
+- Revert is instant and lossless.
+- The chat thread is the canonical record of how a deck was produced.
 
 ---
 
-## Phase 5 — Iteration & Editing (Week 7)
+## Phase 10 — Style overrides UI + ad-hoc image library + always-on quality prompt (week 9)
 
-**Goal:** treat each deck as a living artifact, not a one-shot.
+**Goal:** let users push the agent in directions the references don't capture, without breaking quality bar.
 
-**Backend tasks**
-- `/decks/:id/edit` API: accepts free-form instructions ("split slide 4", "make slide 7 the new closer", "swap the palette to profile B").
-- Use the PPTX Skill's edit workflow (template-edit, not from-scratch).
-- Session resumption: every generation persists a session ID; iteration calls reuse it.
+**Backend**
+- `Generation.overrides_json` schema: `{ palette: string[]?, fonts: { display, body }?, tone?, ad_hoc_images: string[] }`.
+- Ad-hoc image upload endpoint: `POST /generations/:gid/assets` — files persisted under `generations/<gid>/assets/`, paths surfaced to the agent.
+- Quality prompt loader reads from `src/subagents/prompts/quality.md`, version-tagged on disk; admin-only PUT endpoint for editing.
+- The agent **always** receives the quality prompt; user overrides cannot disable it.
 
-**Frontend tasks**
-- "Decks" page: list of past generations with thumbnails, profile used, score.
-- Deck detail view: per-slide thumbnails + an "instruct" textbox that sends edit commands.
-- Diff view between two versions of the same deck (before/after thumbnails side-by-side).
+**Frontend**
+- Generate form's "Style overrides" panel becomes substantial:
+  - Palette: chip row with paste-hex input, "sample from a reference" picker, "reset"
+  - Fonts: display/body family pickers (Google Fonts + system fonts)
+  - Tone: small slider/radio (more conservative ↔ more energetic)
+  - Image drop zone for "use these in this run"
+  - "Save these as project references" checkbox post-generation
+- Admin (when role exists) gets an Edit button on the agency style guide page that also exposes the always-on quality prompt with a "preview affected generations" warning.
+
+**Tests**
+- pytest: overrides land in the agent's context; ad-hoc images make it onto slides; quality prompt is in every generation's recorded `quality_prompt_version`.
 
 **Exit criteria**
-- Edit commands modify the target slide(s) without regressing untouched slides.
-- Version history is browsable and restorable.
+- Overriding the palette to "navy + orange" produces a navy + orange deck without breaking layout/spacing rules.
+- Ad-hoc images appear on slides where they make sense.
 
 ---
 
-## Phase 6 — Multi-Profile, Assets & Polish (Week 8)
+## Phase 11 — Save-back loop + accepted-deck-as-reference (week 10)
 
-**Goal:** real-world usability for the user's day job.
+**Goal:** every accepted deck flows back into the system as future fuel.
 
-**Backend tasks**
-- Multiple named profiles with switching at generation time.
-- `assets/` library: logos, recurring icons; agent picks from this set instead of hallucinating image references.
-- Redaction pass on profile JSON (strip incidental text fragments).
-- Slash commands surfaced to the SDK: `/ingest`, `/style-guide`, `/profiles`.
+**Backend**
+- "Accept & download" endpoint: `POST /generations/:gid/accept` →
+  - Marks generation `accepted`
+  - Saves the final `.pptx` + thumbnails to permanent storage
+  - Creates a new `Reference` of `kind=context_pptx` on the originating project (auto-named, with `notes: "auto-saved from generation <gid>: <topic>"`, `origin: generated`)
+  - Returns the signed download URL
+- Decks list endpoint enriched with origin tag.
+- "Promote to design reference" action — `POST /generations/:gid/promote-design` — re-tags the saved-back reference as `design_pptx`.
+- Context-builder de-prioritizes `origin: generated` references when picking design analogs (PRD risk #4).
 
-**Frontend tasks**
-- "Settings" page: list of profiles, default profile picker, asset uploader, theme (light/dark).
-- Empty-state polish, error toasts, loading skeletons across all pages.
-- Keyboard shortcuts (`g g` → Generate, `g k` → Knowledge Base, `cmd+s` saves the style guide).
+**Frontend**
+- Final-deck card shows: download button, "Save another copy as design reference" toggle, "Open in PowerPoint" link (where supported).
+- **Decks** tab of project workspace: chronological list of past generations with previews, accept status, prompt summary, "duplicate as starting point" action.
+- Reference cards visually distinguish `origin: generated` vs uploaded.
+
+**Tests**
+- pytest: accept flow creates exactly one new reference; promote-design changes its kind; the next generation that runs over that project picks it up.
+- Playwright: generate → accept → confirm the deck appears in references → start a new generation → see the saved-back deck listed in available context.
 
 **Exit criteria**
-- A new user can go cold-start → generated deck without reading documentation.
-- All flows have non-empty empty states and graceful error handling.
+- Accepted decks become available as references within the same session.
+- Origin tagging correctly biases the context builder.
 
 ---
 
-## Phase 7 — Auth, Multi-User & Storage Hardening (Week 9, optional for v1)
+## Phase 12 — Polish, observability, deploy, RBAC v0 (weeks 11–12)
 
-**Goal:** stop being a single-user toy.
+**Goal:** production-ready.
 
-**Backend tasks**
-- Magic-link auth (Resend or SES) + JWT sessions.
-- Per-user namespacing on profiles, decks, style guide.
-- Swap local filesystem for S3-compatible storage (MinIO in dev, S3 in prod) behind a storage interface.
-- Rate limiting + per-user generation quota.
+**Backend**
+- OpenTelemetry traces across: ingestion modules, context builder, generator, editor, QA reviewer.
+- `structlog` JSON logs with `agency_id` / `user_id` / `generation_id` propagated.
+- Sentry (errors only).
+- Concurrency limit: Redis semaphore caps concurrent generations per agency at 4; queued jobs surface position via SSE.
+- Cost meter: every Anthropic API call records token counts → surface USD estimate per generation.
+- Per-employee monthly budget (admin-overrideable).
+- RBAC v0: `role` field on `User` (`employee` | `admin`); admin-only endpoints (style-guide PUT, quality-prompt PUT, audit-log GET).
 
-**Frontend tasks**
-- Sign-in page, account menu, sign-out.
-- Per-user dashboards.
-- Sharing: "share profile with teammate" (read-only link).
+**Frontend**
+- Empty states + loading skeletons across every page.
+- Keyboard shortcuts (`g c` clients, `g p` projects, `g r` references, `g g` generate, `cmd/ctrl+s` saves).
+- Cost banner on the generate page.
+- Admin pages: users list, audit log, edit always-on quality prompt.
 
-**Exit criteria**
-- Two users on the same instance see strictly disjoint data.
-- Storage backend is swappable via env var.
+**Ops**
+- `docker-compose.prod.yml` (api, web, postgres, minio, redis, libreoffice, caddy/TLS).
+- Backup script for postgres + blob store.
+- README runbooks: generation failing, blob store full, API key rotation.
+- GitHub Actions CI: lint (ruff, eslint), type-check (mypy, tsc), test (pytest, playwright), build images.
 
----
-
-## Phase 8 — Observability, Testing & CI (Week 10)
-
-**Goal:** ship with confidence.
-
-**Backend tasks**
-- Structured logging (JSON, `structlog`) with run IDs propagated through SSE.
-- OpenTelemetry traces for: ingestion, generation, hook decisions, QA scores.
-- pytest suite: unit tests on `extract_style`, integration test that runs ingest → generate → QA on a fixture corpus.
-- GitHub Actions: lint (ruff, eslint), type-check (mypy, tsc), test, build Docker images.
-
-**Frontend tasks**
-- Playwright smoke tests for the four core flows (ingest, generate, edit, style-guide-edit).
-- Sentry (or self-hosted GlitchTip) wired up.
+**Tests**
 - Lighthouse budget on the generate page (TTFB, INP).
+- Load test: 10 concurrent users, 50 generations queued; ensure semaphore + UI feedback work.
 
 **Exit criteria**
-- CI green on `main`; PRs blocked on red checks.
-- One incident-style runbook exists for "generation is failing".
+- Fresh VM → `docker compose up` → working app in < 15 min.
+- One incident-style runbook for "generations are failing" exists and works.
+- Owner signs off after running a real client deck end-to-end.
 
 ---
 
-## Phase 9 — Deployment & Handoff (Week 11)
+## Cross-cutting concerns (applies to every phase)
 
-**Goal:** the user can run this on their own infra.
-
-**Tasks**
-- Production `docker-compose.prod.yml` (api, web, minio, libreoffice sidecar, caddy reverse-proxy with TLS).
-- Backup script for `profiles/`, `assets/`, `style-guide.md`, generated decks.
-- README with: install, configure, ingest, generate, troubleshoot.
-- Demo recording (5 min) walking the cold-start → generated deck flow.
-
-**Exit criteria**
-- Fresh VM → `docker compose up` → working app in under 15 minutes.
-- User signs off after running their real workflow end-to-end.
-
----
-
-## Cross-cutting concerns (apply to every phase)
-
-- **Privacy:** raw deck content never leaves the user's environment; profiles store *style only*, never slide text.
-- **Determinism:** same `(profile, guide, prompt)` should produce visually equivalent decks; assert this in CI.
-- **Cost discipline:** prefer Haiku for ingestion and QA scoring; reserve Opus for generation. Cache extracted styles aggressively.
-- **Accessibility:** all UI components keyboard-navigable, WCAG AA color contrast even in dark mode.
-- **Failure mode:** every long-running operation streams progress; nothing is a black box for more than 5 seconds.
+- **Privacy:** raw client material never leaves the user's environment except for the Anthropic API call; quality prompt is the only thing the agent sees that didn't come from the user's library.
+- **Determinism:** same `(prompt, primary design ref, style guide, quality prompt version)` produces visually-equivalent decks; pin the model version in `Generation.model` for reproducibility.
+- **Cost discipline:** Haiku for ingestion summarization + QA scoring; Opus for authoring + editor sub-agent. Cache nothing per-generation; cache the rendered design-ref thumbnails per-reference (regenerate only on re-upload).
+- **Accessibility:** all UI keyboard-navigable, WCAG AA contrast even in dark mode.
+- **Failure mode:** every long operation streams progress; nothing is a black box for more than 5 seconds.
 
 ---
 
 ## Milestones
 
-| Milestone | End of phase | What "done" looks like |
+| Milestone | End of | What "done" looks like |
 |---|---|---|
-| **M1 — Walking skeleton** | P0 | API + web up, one deck generated. |
-| **M2 — Style-aware MVP** | P2 | Real corpus → matching deck, guide respected. |
-| **M3 — Self-correcting** | P4 | Hooks + QA loop catch and fix violations automatically. |
-| **M4 — Daily-driver** | P6 | User uses it for a real client deck without falling back to PowerPoint manually. |
-| **M5 — Production** | P9 | Deployed, observable, documented, handed off. |
+| **M0** | (already shipped) | Skill-driven generator producing 88/100 QA decks for one user |
+| **M1** | P5 | Multi-user sign-in works; data is real |
+| **M2** | P7 | Reference manager is usable end-to-end |
+| **M3** | P8 | Generation respects scope and uses real references; primary design enforced |
+| **M4** | P9 | Chat editing feels like working with a designer |
+| **M5** | P11 | Accepted decks save back; the loop closes |
+| **M6** | P12 | Production-deployed; admin role + cost meter + observability live |
+
+---
+
+## Open trade-offs the next session must decide
+
+1. **Scope of M-V-P** — is the gate at M3 (generation works) or M4 (chat editing works)? M3 is shippable; M4 is the differentiator.
+2. **Postgres vs SQLite** — agency installs may be small; SQLite + Litestream is meaningfully simpler. Postgres is the default unless an agency-side reason emerges.
+3. **Ad-hoc image library** retention — purge after generation accept, or persist as project assets by default?
+4. **Quality-prompt edit surface** — UI in v2, or admin-edits-the-file-and-redeploys until v2.1?
+5. **Per-client style guide** — defer to v2.1, or fold into P10?

@@ -75,17 +75,18 @@ Return your verdict by calling `submit_qa_report` exactly once. Do not explain i
 """
 
 
-def _img_block(path: Path, slide_index: int) -> dict:
+def _img_block(path: Path) -> dict:
     data = base64.standard_b64encode(path.read_bytes()).decode()
     media = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
     return {
         "type": "image",
         "source": {"type": "base64", "media_type": media, "data": data},
-        "title": f"Slide {slide_index}",
     }
 
 
-def _profile_summary(profile: StyleProfile) -> str:
+def _profile_summary(profile: StyleProfile | None) -> str:
+    if profile is None:
+        return "(no extracted profile — score the deck against the user's style guide and on overall design quality)"
     return json.dumps(
         {
             "palette": profile.palette.model_dump(),
@@ -99,7 +100,7 @@ def _profile_summary(profile: StyleProfile) -> str:
 
 async def qa_review(
     *,
-    profile: StyleProfile,
+    profile: StyleProfile | None,
     plan: DeckPlan,
     thumbnails: list[Path],
     style_guide: str,
@@ -141,7 +142,7 @@ async def qa_review(
     ]
     for i, p in enumerate(thumbnails):
         content.append({"type": "text", "text": f"Slide {i}:"})
-        content.append(_img_block(p, i))
+        content.append(_img_block(p))
 
     log.info("qa.review.start", n_slides=len(thumbnails))
     resp = await client.messages.create(

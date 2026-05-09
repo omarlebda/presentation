@@ -24,6 +24,22 @@ out/
 .turbo/
 *.log
 npm-debug.log*
+*.tsbuildinfo
+
+# Skill agent runtime artefacts (build.js + intermediate decks the agent produces)
+runtime/build.js
+runtime/build*.js
+runtime/*.pptx
+runtime/test*.js
+runtime/assets/
+
+# Claude Code local state
+.claude/scheduled_tasks.lock
+.claude/projects/
+
+# Stray thumbnail artefacts at repo root
+/*_thumb-*.jpg
+/*_thumb*.jpg
 
 # Env / secrets
 .env

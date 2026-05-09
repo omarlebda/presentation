@@ -13,7 +13,7 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en">
-      <body className="font-sans antialiased min-h-screen">
+      <body className="font-sans antialiased min-h-screen" suppressHydrationWarning>
         <div className="mx-auto max-w-6xl px-6 py-8">
           <header className="mb-8 flex items-center justify-between">
             <a href="/" className="text-lg font-semibold tracking-tight">

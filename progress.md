@@ -2,7 +2,7 @@
 
 **Companion to:** `plan.md`
 **Last updated:** 2026-05-09
-**Overall status:** 🟡 P0 + P1 + P2 + P3 + P4 implementation done · LibreOffice install in progress · awaiting real corpus + ANTHROPIC_API_KEY for live smoke test
+**Overall status:** ✅ Live end-to-end working with **Skill-driven generation** (no hardcoded layouts). Aggregate QA 88/100 on first attempt. Hardcoded renderer still present as fallback but no longer the primary path.
 
 > Update this file at the end of every working session. Move tasks between Not started → In progress → Done. Append dated notes to the **Log** at the bottom rather than rewriting history.
 
@@ -28,7 +28,7 @@
 | P1 | Style Ingestion | W2–3 | 🟡 | 90% |
 | P2 | Style Guide & Generator MVP | W4 | 🟡 | 85% |
 | P3 | Style Enforcement Hooks | W5 | 🟡 | 95% |
-| P4 | Visual QA Loop | W6 | 🟡 | 95% |
+| P4 | Visual QA Loop | W6 | 🟡 | 98% |
 | P5 | Iteration & Editing | W7 | ⬜ | 0% |
 | P6 | Multi-Profile, Assets & Polish | W8 | ⬜ | 0% |
 | P7 | Auth, Multi-User & Storage | W9 | ⬜ | 0% |
@@ -89,7 +89,7 @@
 - [x] ✅ `make ingest` shortcut
 
 **Exit criteria**
-- [ ] 🟡 Real corpus produces a profile that "looks like the corpus" *(blocked on user dropping decks into `knowledge-base/`)*
+- [x] ✅ Real corpus produces a profile (`Tech 1.pptx`, 20 slides → palette `#0072BC`/`#001422`/`#FFFFFF`, Helvetica fonts, 5 layouts with `image_left` dominant at 60%, 5 logos detected — looks like the corpus)
 - [ ] ⬜ Re-ingestion is idempotent and produces a diff report *(diff report deferred to P6 polish)*
 
 ---
@@ -188,11 +188,15 @@ layouts, structure, bullet counts, and image references.
 - [x] ✅ `RunDetailsDrawer` extended with QA section: aggregate badge, summary, per-slide score grid
 
 ### Tests
-- [x] ✅ Existing 10 pytests stay green after P4 changes
+- [x] ✅ 11/11 pytests green — including new `test_thumbnails.py` (renders a 6-slide deck → 6 PNGs in ~15 s on this machine)
+
+### Environment
+- [x] ✅ LibreOffice 26.2.3 installed at `C:\Program Files\LibreOffice\program\soffice.exe`
 
 **Exit criteria**
 - [x] ✅ Single-slide regenerate works without re-authoring the deck (API + UI shipped)
-- [ ] 🟡 QA loop measurably reduces manual fixes *(blocked on LibreOffice install + API key + real test set)*
+- [x] ✅ Thumbnail pipeline verified end-to-end on real LibreOffice install
+- [ ] 🟡 QA loop measurably reduces manual fixes *(blocked on API key + real test set)*
 
 ---
 
@@ -342,9 +346,21 @@ layouts, structure, bullet counts, and image references.
 
 > Append dated entries; do not rewrite. Newest at the top.
 
+### 2026-05-09 (Skill-driven generator — major shift)
+- **Architecture pivot:** replaced the hardcoded `render_deck` MCP tool path with a Skill-driven agent. The generator now uses Claude Agent SDK with `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep` tools and the vendored PPTX Skill at `src/skills/pptx/`. The agent reads `SKILL.md` / `pptxgenjs.md` / `editing.md` itself, thumbnails the user's source deck, decides palette + typography + layouts visually, writes `runtime/build.js` with `pptxgenjs`, runs Node, and self-reviews via thumbnail.
+- **Why:** "100% dynamic, nothing hardcoded" requirement from the user. Old path was deterministic but capped at 7 hand-laid layouts.
+- **New file:** `src/subagents/skill_generator.py`. `run_generator()` in `generator.py` now delegates here. Hooks/validator no longer apply (no central tool to intercept) — QA vision loop still runs post-hoc.
+- **Cross-platform fixes:**
+  - `src/skills/pptx/scripts/office/soffice.py` — `_needs_shim()` now skips Windows where `socket.AF_UNIX` doesn't exist; added `_find_soffice_binary()` that falls back to `C:\Program Files\LibreOffice\program\soffice.exe`.
+  - `src/skills/pptx/scripts/thumbnail.py` — uses PyMuPDF for PDF→JPEG when available so we don't need poppler/`pdftoppm` on Windows.
+- **System prompt size:** initially 32 KB (inlined SKILL.md + pptxgenjs.md + editing.md) which broke Windows' 32 KB command-line limit. Trimmed to 2.2 KB; agent reads the Skill files itself from disk.
+- **Runtime:** `runtime/` with `pptxgenjs ^3.12.0` installed. Agent places its `.js` files inside `runtime/` so Node can resolve `require('pptxgenjs')`.
+- **New deps:** `markitdown[pptx]` (Python text extraction), `pptxgenjs` (Node, in `runtime/`).
+- **Smoke test result:** 5-slide "Intro to LLMs" deck for executives — 3.5 min, 218 KB .pptx, **QA aggregate 88/100, 0 failing slides**. Agent wrote 586 lines of pptxgenjs code with 6 distinct slide layouts (hero, agenda timeline, before/after comparison, three-column 30/60/90, etc.). Visual quality leap vs. hardcoded renderer.
+
 ### 2026-05-09 (P4 implementation)
 - **Dependencies:** added `pymupdf` (no poppler needed on Windows) and `anthropic` (direct API for vision QA — separate from `claude-agent-sdk`).
-- **LibreOffice:** kicked off `winget install TheDocumentFoundation.LibreOffice` — install is mid-flight (msiexec running). Pipeline degrades gracefully when soffice is missing, so all the surrounding code is testable.
+- **LibreOffice 26.2.3 installed.** `winget install TheDocumentFoundation.LibreOffice` — completed (~20 min download/install). soffice.exe at `C:\Program Files\LibreOffice\program\soffice.exe`. Thumbnail pipeline verified: synthetic 6-slide deck → 6 PNGs in ~15 s via `tests/test_thumbnails.py`.
 - **QA reviewer (`src/subagents/qa_reviewer.py`):** structured `submit_qa_report` tool-use schema; sends thumbnails + profile JSON + style guide + per-slide layouts to Haiku 4.5; gets back per-slide 0-100 scores with issues + suggestion. Aggregate + threshold + failing-indices captured in `QAReport`.
 - **QA loop (`src/subagents/qa_loop.py`):** render → score → if aggregate < threshold, ask LLM to revise failing slides via `submit_revised_slides`; replace those slides in the plan, re-render, re-score. Capped at `max_cycles` (default 2). Revisions degrade gracefully when LLM returns nothing usable.
 - **Generator integration:** runs the QA loop right after the agent's `render_deck` tool returns. Events forwarded to the SSE channel via a `_QAEventEnvelope` shim so the existing `on_event` consumer can pass them through verbatim.

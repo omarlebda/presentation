@@ -63,6 +63,8 @@ export default function KnowledgeBasePage() {
     [handleFiles]
   );
 
+  const detailRef = useRef<HTMLDivElement>(null);
+
   const onIngest = useCallback(async () => {
     setBusy(true);
     setLog([]);
@@ -74,6 +76,13 @@ export default function KnowledgeBasePage() {
           if (ev.event === "done") {
             const detail = await getProfile(profileName);
             setProfileDetail(detail);
+            // Scroll the new profile into view so the user sees it
+            setTimeout(() => {
+              detailRef.current?.scrollIntoView({
+                behavior: "smooth",
+                block: "start",
+              });
+            }, 100);
           }
         }
       }
@@ -275,7 +284,7 @@ export default function KnowledgeBasePage() {
 
       {/* Profile detail */}
       {profileDetail && (
-        <section className="space-y-3">
+        <section ref={detailRef} className="space-y-3 scroll-mt-6">
           <h2 className="text-lg font-medium">
             Profile detail —{" "}
             <span className="font-mono text-base">{profileDetail.name}</span>

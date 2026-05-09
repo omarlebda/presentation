@@ -156,11 +156,13 @@ def create_hidden_placeholder(size: tuple[int, int]) -> Image.Image:
 
 
 def convert_to_images(pptx_path: Path, temp_dir: Path) -> list[Path]:
+    from office.soffice import _find_soffice_binary  # type: ignore
+
     pdf_path = temp_dir / f"{pptx_path.stem}.pdf"
 
     result = subprocess.run(
         [
-            "soffice",
+            _find_soffice_binary(),
             "--headless",
             "--convert-to",
             "pdf",
@@ -173,20 +175,38 @@ def convert_to_images(pptx_path: Path, temp_dir: Path) -> list[Path]:
         env=get_soffice_env(),
     )
     if result.returncode != 0 or not pdf_path.exists():
-        raise RuntimeError("PDF conversion failed")
+        raise RuntimeError(f"PDF conversion failed: {result.stderr}")
 
-    result = subprocess.run(
-        [
-            "pdftoppm",
-            "-jpeg",
-            "-r",
-            str(CONVERSION_DPI),
-            str(pdf_path),
-            str(temp_dir / "slide"),
-        ],
-        capture_output=True,
-        text=True,
-    )
+    # Use PyMuPDF for PDF→JPEG so we don't depend on poppler/pdftoppm on Windows.
+    try:
+        import fitz  # type: ignore
+    except ImportError:
+        # Fallback to pdftoppm if PyMuPDF isn't installed.
+        result = subprocess.run(
+            [
+                "pdftoppm",
+                "-jpeg",
+                "-r",
+                str(CONVERSION_DPI),
+                str(pdf_path),
+                str(temp_dir / "slide"),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"PDF→JPEG failed: {result.stderr}")
+    else:
+        doc = fitz.open(str(pdf_path))
+        for i, page in enumerate(doc, start=1):
+            pix = page.get_pixmap(dpi=CONVERSION_DPI)
+            pix.save(str(temp_dir / f"slide-{i}.jpg"))
+        doc.close()
+        # Make a no-op subprocess result so downstream return-code checks pass.
+        class _Result:  # noqa: D401
+            returncode = 0
+            stderr = ""
+        result = _Result()  # type: ignore[assignment]
     if result.returncode != 0:
         raise RuntimeError("Image conversion failed")
 

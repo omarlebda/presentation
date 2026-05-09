@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -25,3 +26,8 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+# claude-agent-sdk and the anthropic SDK both read ANTHROPIC_API_KEY from the
+# environment, so push it from .env into os.environ at import time.
+if settings.anthropic_api_key and not os.getenv("ANTHROPIC_API_KEY"):
+    os.environ["ANTHROPIC_API_KEY"] = settings.anthropic_api_key

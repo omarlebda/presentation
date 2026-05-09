@@ -33,6 +33,7 @@ from src.schema import (
     StyleProfile,
 )
 from src.subagents.qa_loop import run_qa_loop
+from src.subagents.skill_generator import run_skill_generator
 from src.tools.render_pptx import render_deck
 from src.tools.style_guide import read_style_guide
 from src.tools.thumbnails import render_thumbnails
@@ -226,44 +227,36 @@ async def run_generator(
     qa_max_cycles: int = 2,
     on_event: Any = None,
 ) -> tuple[Path, RunLog]:
-    profile_path = settings.profiles_dir / f"{profile_name}.json"
-    if not profile_path.exists():
-        raise FileNotFoundError(f"Profile not found: {profile_name}")
+    """Skill-driven generation orchestrator.
 
-    profile = StyleProfile.model_validate_json(profile_path.read_text(encoding="utf-8"))
+    Delegates authoring to `run_skill_generator` (which uses the official PPTX
+    Skill via the Claude Agent SDK with Bash/Read/Write/Edit tools — no
+    hardcoded layouts). Wraps with a run log and the post-hoc QA vision loop.
+    `profile_name` and `mode` are accepted for API compatibility but the
+    Skill-driven path doesn't use the deterministic plan validator.
+    """
     style_guide = read_style_guide()
-
     output_name = output_name or f"deck-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
     run_log = RunLog(stem=output_name, profile=profile_name, mode=mode)
 
-    outline_block = f"\n- Outline hint:\n{outline}\n" if outline else ""
-    user_prompt = (
-        "Generate a presentation.\n\n"
-        f"- Topic: {topic}\n"
-        f"- Audience: {audience or 'general professional audience'}\n"
-        f"- Target slide count: ~{slide_count}\n"
-        f"- Profile to apply: `{profile_name}`\n"
-        f"- Output name: `{output_name}`"
-        f"{outline_block}\n\n"
-        f"Plan the deck, then call `render_deck` exactly once with "
-        f'profile_name="{profile_name}" and output_name="{output_name}".'
-    )
-
-    options = build_generator_options(
-        profile,
-        style_guide,
+    log.info(
+        "generator.start",
+        topic=topic,
+        profile=profile_name,
+        slides=slide_count,
         mode=mode,
-        run_log=run_log,
-        max_retries=max_retries,
+        path="skill",
     )
-    log.info("generator.start", topic=topic, profile=profile_name, slides=slide_count, mode=mode)
 
     try:
-        async with ClaudeSDKClient(options=options) as client:
-            await client.query(user_prompt)
-            async for msg in client.receive_response():
-                if on_event is not None:
-                    await on_event(msg)
+        out_pptx = await run_skill_generator(
+            topic=topic,
+            audience=audience,
+            slide_count=slide_count,
+            outline=outline,
+            output_name=output_name,
+            on_event=on_event,
+        )
     except Exception as e:
         run_log.error = str(e)
         run_log.final_status = "failed"
@@ -271,54 +264,71 @@ async def run_generator(
         write_run_log(run_log)
         raise
 
-    out_pptx = settings.outputs_dir / f"{output_name}.pptx"
-
-    # ---- Visual QA loop ----
+    # ---- Visual QA loop (post-hoc on the Skill-produced deck) ----
+    # The Skill path doesn't emit a structured DeckPlan, so QA's slide-revision
+    # step (which mutates a plan) can't run. We still score the deck via vision
+    # for visibility — but skip the revise sub-step by setting max_cycles=1.
     if out_pptx.exists():
-        plan_path = settings.outputs_dir / f"{output_name}.plan.json"
         try:
-            plan = DeckPlan.model_validate_json(plan_path.read_text(encoding="utf-8"))
+            from src.tools.thumbnails import render_thumbnails as _rt
+            from src.subagents.qa_reviewer import qa_review as _qa
+            from src.schema import DeckPlan as _DP, SlidePlan as _SP
 
-            async def _qa_event(name: str, data: dict) -> None:
-                # Re-emit QA events on the same generator stream the API consumes
-                if on_event is not None:
-                    await on_event(_QAEventEnvelope(name=name, data=data))
+            stem = out_pptx.stem
+            thumbs_dir = settings.outputs_dir / f"{stem}-thumbs"
+            thumbs = _rt(out_pptx, thumbs_dir)
 
-            revised_plan, qa_report = await run_qa_loop(
-                profile=profile,
-                plan=plan,
-                style_guide=style_guide,
-                deck_path=out_pptx,
-                threshold=qa_threshold,
-                max_cycles=qa_max_cycles,
-                on_event=_qa_event,
-            )
-            # Persist revised plan (in case slides got re-rendered)
-            plan_path.write_text(revised_plan.model_dump_json(indent=2), encoding="utf-8")
-            run_log.qa = qa_report
+            if on_event:
+                await on_event(_QAEventEnvelope(name="qa_thumbnails", data={"count": len(thumbs)}))
+
+            if thumbs:
+                # Build a minimal stand-in plan so qa_review's prompt can list slides.
+                stand_in = _DP(
+                    title=topic,
+                    slides=[_SP(layout="other", title=f"Slide {i}") for i in range(len(thumbs))],
+                )
+                qa_report = await _qa(
+                    profile=None,  # Skill path = no extracted profile
+                    plan=stand_in,
+                    thumbnails=thumbs,
+                    style_guide=style_guide,
+                    threshold=qa_threshold,
+                )
+                qa_report.cycles = 1
+                run_log.qa = qa_report
+                if on_event:
+                    await on_event(
+                        _QAEventEnvelope(
+                            name="qa_score",
+                            data={
+                                "cycle": 1,
+                                "aggregate": qa_report.aggregate_score,
+                                "failing": qa_report.failing_slide_indices,
+                                "summary": qa_report.summary,
+                                "slides": [s.model_dump() for s in qa_report.slides],
+                            },
+                        )
+                    )
+            else:
+                if on_event:
+                    await on_event(
+                        _QAEventEnvelope(
+                            name="qa_skipped",
+                            data={"reason": "no thumbnails (LibreOffice missing or render failed)"},
+                        )
+                    )
         except Exception as e:
             log.warning("qa.loop_failed", err=str(e))
 
     run_log.deck_path = str(out_pptx) if out_pptx.exists() else None
     run_log.finished_at = datetime.utcnow()
-
-    has_repairs = any(
-        e.decision == "repair" or any(v.repaired for v in e.violations)
-        for e in run_log.events
-    )
-    if not out_pptx.exists():
-        run_log.final_status = "failed"
-    elif has_repairs or run_log.retries > 0:
-        run_log.final_status = "repaired"
-    else:
-        run_log.final_status = "ok"
+    run_log.final_status = "ok" if out_pptx.exists() else "failed"
 
     write_run_log(run_log)
     log.info(
         "generator.done",
         out=str(out_pptx),
         status=run_log.final_status,
-        retries=run_log.retries,
         qa=run_log.qa.aggregate_score if run_log.qa else None,
     )
     return out_pptx, run_log

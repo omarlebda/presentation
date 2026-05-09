@@ -1,0 +1,9 @@
+{
+  "name": "ai-presentation-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Node runtime for the PPTX Skill (pptxgenjs)",
+  "dependencies": {
+    "pptxgenjs": "^3.12.0"
+  }
+}
